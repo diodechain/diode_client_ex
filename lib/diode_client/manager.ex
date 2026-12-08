@@ -1164,7 +1164,8 @@ defmodule DiodeClient.Manager do
   defp safe_send(pid, message) when is_pid(pid), do: send(pid, message)
 
   defp local_shell?(shell) do
-    function_exported?(shell, :local_peak?, 0) and shell.local_peak?()
+    Code.ensure_loaded?(shell) and function_exported?(shell, :local_peak?, 0) and
+      shell.local_peak?()
   end
 
   defp ensure_local_peak_poller(shell, state = %Manager{local_peak_pollers: pollers}) do
@@ -1344,4 +1345,7 @@ defmodule DiodeClient.Manager do
       end
     end)
   end
+
+  @doc false
+  def __test_local_shell__(shell), do: local_shell?(shell)
 end
