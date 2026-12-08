@@ -159,4 +159,14 @@ defmodule DiodeClientManagerTest do
     assert result.online == false
     assert result.conns == %{}
   end
+
+  test "local_shell? loads unloaded shell module before checking local_peak?/0" do
+    :code.purge(Anvil)
+    :code.delete(Anvil)
+    refute :code.is_loaded(Anvil)
+
+    assert Manager.__test_local_shell__(Anvil) == true
+    assert Manager.__test_local_shell__(DiodeClient.Shell.Base) == false
+    assert Manager.__test_local_shell__(:nonexistent_shell_module) == false
+  end
 end
