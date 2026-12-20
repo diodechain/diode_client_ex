@@ -80,7 +80,7 @@ defmodule DiodeClient.Contracts.Factory do
       drive_version: 161,
       drive: Hash.to_address(0x23233D9ED033A6EBBBB1A0E003D3FE6A394B527E),
       factory: factory,
-      fleet_member: Hash.to_address(0x0),
+      fleet_member: Hash.to_address(0x86F282834ABBAAA082B4A9B472239487A42F3871),
       proxy_code_hash:
         Hash.keccak_256(
           @constructor_base <> ABI.encode_args(["address", "address"], [0, factory])
