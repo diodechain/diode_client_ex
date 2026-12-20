@@ -489,6 +489,11 @@ defmodule DiodeClient.Connection do
     timestamp = Block.timestamp(peak)
     local_address = Ticket.create_local_address(preferred_server_ids, timestamp)
 
+    next_epoch =
+      if Block.diode?(peak), do: div(Block.number(peak), 40_320), else: Block.epoch(peak)
+
+    {conns, paid_bytes} = ticket_counters_for_epoch(last_ticket, next_epoch, conns, paid_bytes)
+
     tck =
       if Block.diode?(peak) do
         ticket(
@@ -503,7 +508,7 @@ defmodule DiodeClient.Connection do
       else
         ticketv2(
           server_id: Wallet.address!(server_wallet),
-          epoch: Block.epoch(peak),
+          epoch: next_epoch,
           chain_id: ticket_shell.chain_id(),
           total_connections: conns,
           total_bytes: paid_bytes + @ticket_size,
@@ -512,23 +517,33 @@ defmodule DiodeClient.Connection do
         )
       end
 
-    if not is_atom(last_ticket) and Ticket.epoch(last_ticket) != Ticket.epoch(tck) do
-      raise "DiodeClient epoch mismatch"
-    end
-
     tck = Ticket.device_sign(tck, Wallet.privkey!(DiodeClient.wallet()))
     req = req_id()
     msg = encode!([req, Ticket.message(tck)])
 
     state = %{
       state
-      | pending_tickets: Map.put(pending_tickets, req, tck),
+      | conns: conns,
+        pending_tickets: Map.put(pending_tickets, req, tck),
         paid_bytes: Ticket.total_bytes(tck),
         ticket_count: tc + 1,
         last_ticket: tck
     }
 
     {req, ssl_send!(state, msg)}
+  end
+
+  @doc false
+  def ticket_counters_for_epoch(last_ticket, next_epoch, conns, paid_bytes) do
+    if not is_atom(last_ticket) and Ticket.epoch(last_ticket) != next_epoch do
+      Logger.debug(
+        "DiodeClient epoch rollover #{Ticket.epoch(last_ticket)} -> #{next_epoch}; resetting ticket counters"
+      )
+
+      {1, 0}
+    else
+      {conns, paid_bytes}
+    end
   end
 
   defp encode!(list) do

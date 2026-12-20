@@ -203,7 +203,7 @@ defmodule DiodeClient do
       {module, fun, args} -> apply(module, fun, args)
       cb when is_function(cb) -> cb.()
       address = <<_::160>> -> address
-      nil -> set_fleet_address(Base16.decode("0x8aFe08d333f785C818199a5bdc7A52ac6Ffc492A"))
+      nil -> set_fleet_address(Base16.decode("0x5c6ED819886b77017baAf81ef0E7abEAcb17bD1D"))
     end
   end
 
