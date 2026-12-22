@@ -249,7 +249,7 @@ defmodule DiodeClient.Connection do
         state =
           %Connection{state | socket: socket, server_wallet: server_wallet, recv_id: recv_id}
           |> update_info()
-          |> ssl_send!(Rlp.encode!([@hello_req, ["hello", @vsn]]))
+          |> ssl_send!(Rlp.encode!([@hello_req, ["hello", @vsn, "zlib"]]))
 
         {:noreply, state}
 
@@ -532,7 +532,7 @@ defmodule DiodeClient.Connection do
   end
 
   defp encode!(list) do
-    Rlp.encode!(list)
+    Rlp.encode!(list) |> :zlib.zip()
   end
 
   @doc false
@@ -841,6 +841,13 @@ defmodule DiodeClient.Connection do
   end
 
   defp decode!(rlp) do
+    rlp =
+      try do
+        :zlib.unzip(rlp)
+      rescue
+        _ -> rlp
+      end
+
     Rlp.decode!(rlp)
   end
 

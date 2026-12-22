@@ -5,7 +5,7 @@ defmodule DiodeClient.Mux do
   `portopen`, `portsend`, and `portclose` share one TLS socket. Each port
   is a channel. `drain/4` serves a channel until it has sent `quantum/0`
   bytes (64KB), then rotates to the next channel. Sending stops once
-  `usage` is at least `usage_limit/0` (128KB in flight). A frame that
+  `usage` is at least `usage_limit/0` (512KB in flight). A frame that
   starts under the limit is still sent if it crosses the limit; the
   following frame waits.
 
@@ -13,7 +13,7 @@ defmodule DiodeClient.Mux do
   O(1). The relay counterpart is `Network.Mux`.
   """
 
-  @usage_limit 1_048_576
+  @usage_limit 512_000
   @quantum 64_000
 
   @doc "Bytes that may be in flight before an ack is required."

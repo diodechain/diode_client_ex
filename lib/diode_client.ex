@@ -60,7 +60,7 @@ defmodule DiodeClient do
   def start(_start_type, _start_args) do
     ETSLru.new(ShellCache, 10_000, {__MODULE__, :filter_invalid_object})
     ETSLru.new(HashCache, 1_000)
-    ETSLru.new(PortRelayCache, 1_000)
+    :ets.new(PortRelayCache, [:named_table, :set, :public, read_concurrency: true])
     Supervisor.start_link([], strategy: :one_for_one, name: __MODULE__)
   end
 
