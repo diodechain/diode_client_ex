@@ -1,6 +1,18 @@
 defmodule DiodeClient.Port do
   @moduledoc false
-  alias DiodeClient.{Acceptor, Control, Port, Certs, Connection, Wallet, Manager, Shell, Ticket}
+  alias DiodeClient.{
+    Acceptor,
+    Control,
+    Port,
+    PortRelayCache,
+    Certs,
+    Connection,
+    Wallet,
+    Manager,
+    Shell,
+    Ticket
+  }
+
   use GenServer
   require Logger
 
@@ -488,6 +500,9 @@ defmodule DiodeClient.Port do
     do_connect(conns, destination, port, options, deadline)
   end
 
+  @relay_cache_ttl_ms 5 * 60 * 1_000
+  @relay_cache_max_entries 1_000
+
   defp server_candidates(destination, options) do
     case Shell.get_object(destination) do
       nil ->
@@ -508,13 +523,93 @@ defmodule DiodeClient.Port do
 
         {seeds, rest} = Enum.split_with(rest, fn {_, %{type: type}} -> type == :seed end)
 
-        if portopen2?(options) do
-          seeds
-        else
-          preferred ++ seeds ++ rest
-        end
-        |> Enum.take(Keyword.get(options, :limit, 6))
+        ordered =
+          if portopen2?(options) do
+            seeds
+          else
+            preferred ++ seeds ++ rest
+          end
+
+        ordered = prioritize_cached_relay(ordered, destination, options)
+
+        Enum.take(ordered, Keyword.get(options, :limit, 6))
     end
+  end
+
+  @doc false
+  def prioritize_cached_relay(ordered, destination, options) do
+    case cached_relay_addr(destination, options) do
+      nil ->
+        ordered
+
+      cached_addr ->
+        case Enum.split_with(ordered, fn {_, %{server_address: addr}} ->
+               addr == cached_addr
+             end) do
+          {[], _} -> ordered
+          {cached, others} -> cached ++ others
+        end
+    end
+  end
+
+  defp relay_cache_key(destination, options), do: {destination, portopen2?(options)}
+
+  @doc false
+  def cached_relay_addr(destination, options \\ []) do
+    if :ets.whereis(PortRelayCache) != :undefined do
+      case :ets.lookup(PortRelayCache, relay_cache_key(destination, options)) do
+        [{_key, {addr, ts}}] when is_integer(ts) ->
+          if System.monotonic_time(:millisecond) - ts <= @relay_cache_ttl_ms do
+            addr
+          end
+
+        _ ->
+          nil
+      end
+    end
+  end
+
+  @doc false
+  def put_cached_relay(destination, options, server_address) when is_binary(server_address) do
+    if :ets.whereis(PortRelayCache) != :undefined do
+      key = relay_cache_key(destination, options)
+
+      if :ets.info(PortRelayCache, :size) >= @relay_cache_max_entries and
+           :ets.lookup(PortRelayCache, key) == [] do
+        :ets.delete_all_objects(PortRelayCache)
+      end
+
+      :ets.insert(PortRelayCache, {key, {server_address, System.monotonic_time(:millisecond)}})
+    end
+
+    :ok
+  end
+
+  def put_cached_relay(_destination, _options, _server_address), do: :ok
+
+  @doc false
+  def evict_cached_relay_if_match(destination, options, server_address)
+      when is_binary(server_address) do
+    if :ets.whereis(PortRelayCache) != :undefined do
+      :ets.match_delete(
+        PortRelayCache,
+        {relay_cache_key(destination, options), {server_address, :_}}
+      )
+    end
+
+    :ok
+  end
+
+  def evict_cached_relay_if_match(_destination, _options, _server_address), do: :ok
+
+  defp cache_connect_result(ok = {:ok, _}, destination, options, server_address) do
+    put_cached_relay(destination, options, server_address)
+    ok
+  end
+
+  defp cache_connect_result(err = {:error, _}, destination, options, server_address) do
+    evict_cached_relay_if_match(destination, options, server_address)
+    err
   end
 
   defp portopen2?(options) do
@@ -525,7 +620,7 @@ defmodule DiodeClient.Port do
     Keyword.get(options, :access, "rw")
   end
 
-  defp do_connect([{pid, _info} | conns], destination, port, options, deadline) do
+  defp do_connect([{pid, info} | conns], destination, port, options, deadline) do
     left = remaining(deadline)
 
     if left <= 0 do
@@ -550,22 +645,28 @@ defmodule DiodeClient.Port do
       |> case do
         ["ok", port_num] when is_integer(port_num) ->
           address = Connection.server_url(pid)
-          print? = Keyword.get(options, :print?, false)
 
-          if print? do
+          if Keyword.get(options, :print?, false) do
+            put_cached_relay(destination, options, info.server_address)
             {:ok, %Port.Relay{url: address, port: port_num, source_addr: destination}}
           else
             direct_connect(address, port_num, :client, remaining(deadline))
+            |> cache_connect_result(destination, options, info.server_address)
           end
 
         ["ok", pid] ->
           update_peer_port(pid, destination, port)
+
           tls_connect(pid, remaining(deadline))
+          |> cache_connect_result(destination, options, info.server_address)
 
         {:error, :timeout} ->
+          evict_cached_relay_if_match(destination, options, info.server_address)
           {:error, :timeout}
 
         {:error, reason} ->
+          evict_cached_relay_if_match(destination, options, info.server_address)
+
           "failed to connect to #{inspect(DiodeClient.Base16.encode(destination))}:#{port} (#{inspect(reason)})"
           |> Logger.debug()
 

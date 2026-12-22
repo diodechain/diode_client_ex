@@ -863,9 +863,6 @@ defmodule DiodeClient.Connection do
         _ -> rlp
       end
 
-    # id = :erlang.phash2(rlp)
-    # File.write!("rlp.log", "#{id}:#{DiodeClient.Base16.encode(rlp)}\n", [:append])
-    # IO.puts("received rlp: #{id} bytes: #{byte_size(rlp)}")
     Rlp.decode!(rlp)
   end
 
@@ -1177,21 +1174,15 @@ defmodule DiodeClient.Connection do
 
     key = {__MODULE__, :ssl_options, role, wallet}
 
-    options =
-      case :persistent_term.get(key, nil) do
-        nil ->
-          options = do_ssl_options(role, wallet)
-          :persistent_term.put(key, options)
-          options
+    case :persistent_term.get(key, nil) do
+      nil ->
+        options = do_ssl_options(role, wallet)
+        :persistent_term.put(key, options)
+        options
 
-        options ->
-          options
-      end
-
-    options
-    |> Keyword.put_new(:nodelay, true)
-    |> Keyword.put_new(:delay_send, false)
-    |> Keyword.put_new(:buffer, 65_536)
+      options ->
+        options
+    end
   end
 
   defp do_ssl_options(role, wallet) do
@@ -1201,15 +1192,16 @@ defmodule DiodeClient.Connection do
 
     [
       active: false,
+      buffer: 65_536,
       cacerts: [cert],
       cert: cert,
-      delay_send: true,
+      delay_send: false,
       eccs: [:secp256k1],
       key: {:ECPrivateKey, Secp256k1.der_encode_private(private, public)},
       log_alert: false,
       log_level: :warning,
       mode: :binary,
-      nodelay: false,
+      nodelay: true,
       packet: @packet_header,
       reuse_sessions: true,
       reuseaddr: true,

@@ -65,8 +65,9 @@ defmodule DiodeClient.MuxTest do
   end
 
   describe "in-flight window" do
-    test "both streams share the 128KB window" do
-      channels = channels(a: repeated(4, 40_000), b: repeated(4, 40_000))
+    test "both streams share the in-flight window" do
+      half = div(Mux.usage_limit(), 3)
+      channels = channels(a: repeated(4, half), b: repeated(4, half))
       {rest, usage, sent, _cursor} = drain(channels, 0)
       ids = sent_ids({rest, usage, sent, nil})
 
@@ -79,10 +80,11 @@ defmodule DiodeClient.MuxTest do
     end
 
     test "a frame that lands on the limit holds the next frame" do
-      channels = channels(a: [<<0::size(128_000 * 8)>>, <<1>>])
+      limit = Mux.usage_limit()
+      channels = channels(a: [<<0::size(limit * 8)>>, <<1>>])
       {rest, usage, sent, _} = drain(channels, 0)
       assert length(sent) == 1
-      assert usage == 128_000
+      assert usage == limit
       assert length(Mux.to_list(rest.a)) == 1
 
       {_rest, _usage, held, _} = drain(rest, usage)
