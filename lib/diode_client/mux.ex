@@ -13,7 +13,7 @@ defmodule DiodeClient.Mux do
   O(1). The relay counterpart is `Network.Mux`.
   """
 
-  @usage_limit 128_000
+  @usage_limit 1_048_576
   @quantum 64_000
 
   @doc "Bytes that may be in flight before an ack is required."
