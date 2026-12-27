@@ -416,9 +416,13 @@ defmodule DiodeClient.Manager do
     {:noreply, state}
   end
 
-  def handle_info(:update, state) do
+  def handle_info({:update, token}, state = %Manager{update_timer: {token, _timer}}) do
     state = %{state | update_timer: nil, last_update_ms: System.monotonic_time(:millisecond)}
     {:noreply, update(state)}
+  end
+
+  def handle_info({:update, _stale_token}, state) do
+    {:noreply, state}
   end
 
   defp handle_exit(pid, reason, state = %Manager{conns: conns}) do
@@ -549,6 +553,7 @@ defmodule DiodeClient.Manager do
           pid
 
         {:error, {:already_started, pid}} ->
+          safe_send(pid, :report_info)
           pid
       end
 
@@ -953,7 +958,8 @@ defmodule DiodeClient.Manager do
     end
   end
 
-  defp schedule_update(state = %Manager{update_timer: timer}) when is_reference(timer) do
+  defp schedule_update(state = %Manager{update_timer: {_token, timer}})
+       when is_reference(timer) do
     state
   end
 
@@ -965,13 +971,14 @@ defmodule DiodeClient.Manager do
         max(0, timeout - (System.monotonic_time(:millisecond) - last_ms))
       end
 
-    timer = Process.send_after(self(), :update, delay)
-    %{state | update_timer: timer}
+    token = make_ref()
+    timer = Process.send_after(self(), {:update, token}, delay)
+    %{state | update_timer: {token, timer}}
   end
 
   defp cancel_update_timer(state = %Manager{update_timer: nil}), do: state
 
-  defp cancel_update_timer(state = %Manager{update_timer: timer}) do
+  defp cancel_update_timer(state = %Manager{update_timer: {_token, timer}}) do
     Process.cancel_timer(timer)
     %{state | update_timer: nil}
   end

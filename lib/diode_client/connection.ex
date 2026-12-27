@@ -186,6 +186,9 @@ defmodule DiodeClient.Connection do
       :ping ->
         init_loop(state, count)
 
+      :report_info ->
+        init_loop(state, count)
+
       msg = :stop ->
         handle_info(msg, state)
 
@@ -225,6 +228,9 @@ defmodule DiodeClient.Connection do
 
     receive do
       :ping ->
+        idle_until(state, deadline)
+
+      :report_info ->
         idle_until(state, deadline)
 
       msg = {:subscribe, _} ->
@@ -688,6 +694,10 @@ defmodule DiodeClient.Connection do
     {:noreply, state}
   end
 
+  def handle_info(:report_info, state = %Connection{}) do
+    {:noreply, update_info(%{state | last_reported_info: nil})}
+  end
+
   def handle_info(:stop, state) do
     maybe_shutdown(%{state | shutdown: true})
   end
@@ -1078,7 +1088,17 @@ defmodule DiodeClient.Connection do
       true ->
         prev_num = Rlpx.bin2uint(prev_reported["number"] || <<0>>)
         new_num = Rlpx.bin2uint(new_peak["number"] || <<0>>)
-        rem(new_num, stride) == 0 or new_num - prev_num >= 2 * stride or new_num < prev_num
+
+        cond do
+          new_num < prev_num ->
+            true
+
+          new_num == prev_num ->
+            new_peak["block_hash"] != prev_reported["block_hash"]
+
+          true ->
+            rem(new_num, stride) == 0 or new_num - prev_num >= 2 * stride
+        end
     end
   end
 

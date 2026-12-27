@@ -196,6 +196,61 @@ defmodule DiodeClient.ConnectionRpcTest do
       assert Connection.should_report_peak?(base, nil, %{}) == true
       assert Connection.should_report_peak?(base, %{}, %{"number" => <<25>>}) == true
     end
+
+    test "publishes same-height reorgs with a different block_hash and skips identical duplicates" do
+      base = DiodeClient.Shell.Base
+      a = %{"number" => DiodeClient.Rlpx.uint2bin(103), "block_hash" => <<1::256>>}
+      b = %{"number" => DiodeClient.Rlpx.uint2bin(103), "block_hash" => <<2::256>>}
+
+      assert Connection.should_report_peak?(base, a, b) == true
+      assert Connection.should_report_peak?(base, a, a) == false
+    end
+
+    test "report_info clears last_reported_info so reused connections recover Manager state" do
+      cached_info = %{
+        latency: 100,
+        server_address: <<1::160>>,
+        peaks: %{},
+        open_port_count: 0,
+        reset_count: 0,
+        max_uptime: nil,
+        started_at: 0
+      }
+
+      state = %Connection{
+        events: :queue.new(),
+        fleet: <<0::160>>,
+        server: "relay.example",
+        server_ports: [],
+        latency: 100,
+        server_address: <<1::160>>,
+        reported_peaks: %{},
+        last_reported_info: cached_info
+      }
+
+      test_pid = self()
+
+      tracer =
+        spawn_link(fn ->
+          receive do
+            {:trace, ^test_pid, :call, call} -> send(test_pid, {:traced, call})
+          end
+        end)
+
+      :erlang.trace(test_pid, true, [:call, {:tracer, tracer}])
+      :erlang.trace_pattern({DiodeClient.Manager, :update_info, 2}, true, [:local])
+
+      try do
+        assert {:noreply, %Connection{last_reported_info: ^cached_info}} =
+                 Connection.handle_info(:report_info, state)
+
+        assert_receive {:traced, {DiodeClient.Manager, :update_info, [^test_pid, ^cached_info]}},
+                       500
+      after
+        :erlang.trace(test_pid, false, [:call])
+        :erlang.trace_pattern({DiodeClient.Manager, :update_info, 2}, false, [:local])
+      end
+    end
   end
 
   describe "Shell.rpc_retriable" do
