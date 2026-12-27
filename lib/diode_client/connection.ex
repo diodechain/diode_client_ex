@@ -89,6 +89,7 @@ defmodule DiodeClient.Connection do
             max_uptime: nil,
             reported_stable: false,
             subscribed: %{},
+            pollers: %{},
             mux_cursor: nil
 
   def start_link(server, ports) when is_list(ports) do
@@ -397,11 +398,15 @@ defmodule DiodeClient.Connection do
   end
 
   @impl true
-  def handle_call({:mark_subscribed, shell}, from, state = %Connection{subscribed: subscribed}) do
-    if Map.has_key?(subscribed, shell) do
+  def handle_call(
+        {:mark_subscribed, shell},
+        from,
+        state = %Connection{subscribed: subscribed, socket: socket, conns: conns}
+      ) do
+    if socket == nil or Map.has_key?(subscribed, shell) do
       {:reply, false, state}
     else
-      {:reply, true, %{state | subscribed: Map.put(subscribed, shell, from)}}
+      {:reply, {:ok, conns}, %{state | subscribed: Map.put(subscribed, shell, from)}}
     end
   end
 
@@ -451,6 +456,19 @@ defmodule DiodeClient.Connection do
 
   def handle_cast({:rpc_forget, req}, state = %Connection{recv_id: recv_id}) do
     {:noreply, %{state | recv_id: Map.delete(recv_id, req)}}
+  end
+
+  def handle_cast(
+        {:start_poller, shell, conn_gen},
+        state = %Connection{conns: conns, socket: socket, pollers: pollers}
+      ) do
+    if conn_gen == conns and socket != nil and not Map.has_key?(pollers, shell) do
+      pid = self()
+      poller_pid = spawn_link(fn -> poll(pid, shell) end)
+      {:noreply, %{state | pollers: Map.put(pollers, shell, poller_pid)}}
+    else
+      {:noreply, state}
+    end
   end
 
   defp portopen_cmd?(cmd) when cmd in ["portopen", "portopen2"], do: true
@@ -683,10 +701,10 @@ defmodule DiodeClient.Connection do
   end
 
   @impl true
-  def handle_info({:subscribe, shell}, state = %Connection{shells: old_shells}) do
+  def handle_info({:subscribe, shell}, state = %Connection{shells: old_shells, socket: socket}) do
     state = %{state | shells: MapSet.put(old_shells, shell)}
 
-    if not MapSet.member?(old_shells, shell) do
+    if not MapSet.member?(old_shells, shell) and socket != nil do
       pid = self()
       spawn_link(fn -> subscribe_block!(pid, shell) end)
     end
@@ -715,25 +733,17 @@ defmodule DiodeClient.Connection do
     end
   end
 
-  def handle_info({:EXIT, pid, reason}, state = %Connection{ports: ports, socket: socket}) do
+  def handle_info({:EXIT, pid, reason}, state = %Connection{ports: ports}) do
     # When a port crashes we just clean it up, but don't need to follow
     # Others though we might need to follow, so we hard match here
-    Enum.find(ports, fn {_port_ref, {port_pid, _status}} -> pid == port_pid end)
-    |> case do
+    case Enum.find(ports, fn {_port_ref, {port_pid, _status}} -> pid == port_pid end) do
       {ref, {_pid, status}} ->
         debug("removing port #{Base16.encode(ref)}: #{inspect(pid)} #{inspect(reason)}")
         if status == :up, do: rpc_cast(self(), ["portclose", ref])
         maybe_shutdown(%{state | ports: Map.delete(ports, ref)})
 
       nil ->
-        if reason != :normal do
-          debug("other pid crashed: #{inspect(reason)}")
-          if socket != nil, do: :ssl.close(socket)
-          # This might be a parent exiting
-          {:stop, reason, state}
-        else
-          {:noreply, state}
-        end
+        handle_non_port_exit(pid, reason, state)
     end
   end
 
@@ -749,6 +759,27 @@ defmodule DiodeClient.Connection do
 
       other ->
         other
+    end
+  end
+
+  defp handle_non_port_exit(pid, reason, state = %Connection{pollers: pollers, socket: socket}) do
+    case Enum.find(pollers, fn {_shell, poller_pid} -> pid == poller_pid end) do
+      {shell, _poller_pid} ->
+        if reason not in [:normal, :shutdown] do
+          debug("poller for #{inspect(shell)} exited: #{inspect(reason)}")
+        end
+
+        {:noreply, %{state | pollers: Map.delete(pollers, shell)}}
+
+      nil ->
+        if reason != :normal do
+          debug("other pid crashed: #{inspect(reason)}")
+          if socket != nil, do: :ssl.close(socket)
+          # This might be a parent exiting
+          {:stop, reason, state}
+        else
+          {:noreply, state}
+        end
     end
   end
 
@@ -803,17 +834,34 @@ defmodule DiodeClient.Connection do
   end
 
   defp subscribe_block!(pid, shell) do
-    if GenServer.call(pid, {:mark_subscribed, shell}, :infinity) do
-      case rpc(pid, [shell.prefix() <> "subscribe"]) do
-        ["ok"] ->
-          :ok
-
-        {:error, _} ->
-          spawn_link(fn ->
-            Process.monitor(pid)
-            poll(pid, shell)
-          end)
+    mark =
+      try do
+        GenServer.call(pid, {:mark_subscribed, shell}, :infinity)
+      catch
+        :exit, _ -> false
       end
+
+    case mark do
+      {:ok, conn_gen} ->
+        case rpc(pid, [shell.prefix() <> "subscribe"], disconnect_log_level: :debug) do
+          ["ok"] ->
+            :ok
+
+          {:error, "remote_closed"} ->
+            :ok
+
+          {:error, :timeout} ->
+            :ok
+
+          {:error, "invalid chain"} ->
+            :ok
+
+          {:error, _other} ->
+            GenServer.cast(pid, {:start_poller, shell, conn_gen})
+        end
+
+      false ->
+        :ok
     end
   end
 
@@ -821,12 +869,19 @@ defmodule DiodeClient.Connection do
     timeout = shell.block_time()
 
     receive do
+      :stop ->
+        :ok
+
       {:DOWN, _ref, :process, ^pid, _reason} ->
         :ok
     after
       timeout ->
-        with [binnum] <- rpc(pid, [shell.prefix() <> "getblockpeak"]),
-             [block] <- rpc(pid, [shell.prefix() <> "getblockheader", binnum]) do
+        with [binnum] <-
+               rpc(pid, [shell.prefix() <> "getblockpeak"], disconnect_log_level: :debug),
+             [block] <-
+               rpc(pid, [shell.prefix() <> "getblockheader", binnum],
+                 disconnect_log_level: :debug
+               ) do
           send(pid, {:peak, shell, block})
           poll(pid, shell)
         else
@@ -836,7 +891,31 @@ defmodule DiodeClient.Connection do
     end
   end
 
-  defp reset(state = %Connection{ports: ports, recv_id: recv_id, conns: conns, channels: chs}) do
+  defp stop_pollers(pollers) do
+    Enum.each(pollers, fn {_shell, poller_pid} ->
+      Process.unlink(poller_pid)
+      send(poller_pid, :stop)
+      Process.exit(poller_pid, :shutdown)
+
+      receive do
+        {:EXIT, ^poller_pid, _reason} -> :ok
+      after
+        0 -> :ok
+      end
+    end)
+  end
+
+  defp reset(
+         state = %Connection{
+           ports: ports,
+           pollers: pollers,
+           recv_id: recv_id,
+           conns: conns,
+           channels: chs
+         }
+       ) do
+    stop_pollers(pollers)
+
     Enum.each(ports, fn {_, {pid, status}} ->
       Process.unlink(pid)
       if status == :up, do: Port.close(pid)
@@ -881,6 +960,7 @@ defmodule DiodeClient.Connection do
         max_uptime: max(state.max_uptime || 0, System.os_time(:second) - state.started_at),
         reported_stable: false,
         subscribed: %{},
+        pollers: %{},
         mux_cursor: nil
     }
     |> update_info()
@@ -1161,6 +1241,7 @@ defmodule DiodeClient.Connection do
 
   def rpc(pid, data = [cmd | _rest], opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 120_000)
+    disconnect_log_level = Keyword.get(opts, :disconnect_log_level, :warning)
     # Capture before the call: on connection_shutdown Manager already dropped this pid
     server = server_url(pid)
     req = req_id()
@@ -1179,7 +1260,10 @@ defmodule DiodeClient.Connection do
           {:error, :timeout}
 
         [^req, ["error", "remote_closed"]] ->
-          Logger.warning("DiodeClient remote_closed during RPC(#{inspect(cmd)}) from #{server}")
+          Logger.log(
+            disconnect_log_level,
+            "DiodeClient remote_closed during RPC(#{inspect(cmd)}) from #{server}"
+          )
 
           {:error, "remote_closed"}
 
@@ -1195,7 +1279,8 @@ defmodule DiodeClient.Connection do
       end
     catch
       :exit, :connection_shutdown ->
-        Logger.warning(
+        Logger.log(
+          disconnect_log_level,
           "DiodeClient connection_shutdown during RPC(#{inspect(cmd)}) from #{server}"
         )
 
@@ -1369,12 +1454,27 @@ defmodule DiodeClient.Connection do
     :ssl.setopts(socket, [{:raw, level, opt, <<value::unsigned-little-size(32)>>}])
   end
 
-  defp maybe_shutdown(state = %Connection{shutdown: shutdown, ports: ports, socket: socket}) do
+  @impl true
+  def terminate(_reason, %Connection{pollers: pollers}) do
+    stop_pollers(pollers)
+    :ok
+  end
+
+  defp maybe_shutdown(
+         state = %Connection{shutdown: shutdown, ports: ports, pollers: pollers, socket: socket}
+       ) do
     if shutdown == false or map_size(ports) > 0 do
       {:noreply, state}
     else
+      stop_pollers(pollers)
       if socket != nil, do: :ssl.close(socket)
-      {:stop, :normal, %Connection{state | socket: nil}}
+      {:stop, :normal, %Connection{state | socket: nil, pollers: %{}}}
     end
   end
+
+  @doc false
+  def __test_subscribe_block__(pid, shell), do: subscribe_block!(pid, shell)
+
+  @doc false
+  def __test_reset__(state), do: reset(state)
 end
