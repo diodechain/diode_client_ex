@@ -162,6 +162,42 @@ defmodule DiodeClient.ConnectionRpcTest do
     end
   end
 
+  describe "Connection.should_report_peak?/3" do
+    test "Base reports first peak, aligned stride-25 boundaries, large gaps, and reorgs" do
+      base = DiodeClient.Shell.Base
+      b = fn n -> %{"number" => DiodeClient.Rlpx.uint2bin(n)} end
+
+      assert Connection.peak_report_stride(base) == 25
+      assert Connection.should_report_peak?(base, nil, b.(103)) == true
+      assert Connection.should_report_peak?(base, b.(103), b.(104)) == false
+      assert Connection.should_report_peak?(base, b.(103), b.(124)) == false
+      assert Connection.should_report_peak?(base, b.(103), b.(125)) == true
+      assert Connection.should_report_peak?(base, b.(125), b.(126)) == false
+      assert Connection.should_report_peak?(base, b.(125), b.(174)) == false
+      assert Connection.should_report_peak?(base, b.(125), b.(175)) == true
+      # Catch-up when a stride boundary was missed
+      assert Connection.should_report_peak?(base, b.(101), b.(151)) == true
+      # Reorg / height decrease
+      assert Connection.should_report_peak?(base, b.(125), b.(124)) == true
+    end
+
+    test "non-Base shells report every peak" do
+      b = fn n -> %{"number" => DiodeClient.Rlpx.uint2bin(n)} end
+
+      assert Connection.peak_report_stride(DiodeClient.Shell) == 1
+      assert Connection.should_report_peak?(DiodeClient.Shell, b.(10), b.(11)) == true
+
+      assert Connection.should_report_peak?(DiodeClient.Shell.OasisSapphire, b.(10), b.(11)) ==
+               true
+    end
+
+    test "handles missing number field safely" do
+      base = DiodeClient.Shell.Base
+      assert Connection.should_report_peak?(base, nil, %{}) == true
+      assert Connection.should_report_peak?(base, %{}, %{"number" => <<25>>}) == true
+    end
+  end
+
   describe "Shell.rpc_retriable" do
     test "retries on another connection after the first is killed mid-call" do
       {:ok, bad} = StubConn.start(hang: true, notify: self())

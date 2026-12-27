@@ -72,10 +72,13 @@ defmodule DiodeClient.Connection do
             server_ports: nil,
             latency: @inital_latency,
             server_wallet: nil,
+            server_address: nil,
             socket: nil,
             ticket_shell: nil,
             shells: nil,
             peaks: %{},
+            reported_peaks: %{},
+            last_reported_info: nil,
             pending_tickets: %{},
             ticket_count: 0,
             last_ticket: :never,
@@ -153,11 +156,14 @@ defmodule DiodeClient.Connection do
   end
 
   defp update_info(
-         state = %Connection{server_wallet: wallet, latency: latency, peaks: peaks, ports: ports}
+         state = %Connection{
+           server_address: address,
+           latency: latency,
+           reported_peaks: peaks,
+           ports: ports
+         }
        ) do
-    address = if wallet == nil, do: nil, else: Wallet.address!(wallet)
-
-    Manager.update_info(self(), %{
+    info = %{
       latency: latency,
       server_address: address,
       peaks: peaks,
@@ -165,9 +171,14 @@ defmodule DiodeClient.Connection do
       reset_count: state.reset_count,
       max_uptime: state.max_uptime,
       started_at: state.started_at
-    })
+    }
 
-    state
+    if info == state.last_reported_info do
+      state
+    else
+      Manager.update_info(self(), info)
+      %{state | last_reported_info: info}
+    end
   end
 
   def init_loop(state = %Connection{server_ports: ports}, count) do
@@ -234,6 +245,7 @@ defmodule DiodeClient.Connection do
         state = %{state | latency: timestamp() - now}
 
         server_wallet = Wallet.from_pubkey(Certs.extract(socket))
+        server_address = Wallet.address!(server_wallet)
         :ok = :ssl.setopts(socket, active: true)
         set_keepalive(socket)
         pid = self()
@@ -247,7 +259,13 @@ defmodule DiodeClient.Connection do
         recv_id = Map.put(recv_id, @hello_req, %Cmd{cmd: "hello"})
 
         state =
-          %Connection{state | socket: socket, server_wallet: server_wallet, recv_id: recv_id}
+          %Connection{
+            state
+            | socket: socket,
+              server_wallet: server_wallet,
+              server_address: server_address,
+              recv_id: recv_id
+          }
           |> update_info()
           |> ssl_send!(Rlp.encode!([@hello_req, ["hello", @vsn, "zlib"]]))
 
@@ -653,7 +671,7 @@ defmodule DiodeClient.Connection do
   @impl true
   def handle_info({:peak, shell, peak}, state = %Connection{}) do
     case consume_block(state, shell, peak) do
-      %Connection{} = state -> {:noreply, update_info(state)}
+      %Connection{} = state -> {:noreply, state}
       other -> other
     end
   end
@@ -838,6 +856,8 @@ defmodule DiodeClient.Connection do
         channels: %{},
         channel_usage: 0,
         peaks: %{},
+        reported_peaks: %{},
+        last_reported_info: nil,
         ports: %{},
         recv_id: %{},
         conns: conns + 1,
@@ -845,6 +865,7 @@ defmodule DiodeClient.Connection do
         last_ticket: nil,
         pending_tickets: %{},
         server_wallet: nil,
+        server_address: nil,
         started_at: System.os_time(:second),
         reset_count: state.reset_count + 1,
         max_uptime: max(state.max_uptime || 0, System.os_time(:second) - state.started_at),
@@ -1039,8 +1060,35 @@ defmodule DiodeClient.Connection do
     end
   end
 
+  @doc false
+  def peak_report_stride(DiodeClient.Shell.Base), do: 25
+  def peak_report_stride(_shell), do: 1
+
+  @doc false
+  def should_report_peak?(shell, prev_reported, new_peak) do
+    stride = peak_report_stride(shell)
+
+    cond do
+      prev_reported == nil ->
+        true
+
+      stride <= 1 ->
+        true
+
+      true ->
+        prev_num = Rlpx.bin2uint(prev_reported["number"] || <<0>>)
+        new_num = Rlpx.bin2uint(new_peak["number"] || <<0>>)
+        rem(new_num, stride) == 0 or new_num - prev_num >= 2 * stride or new_num < prev_num
+    end
+  end
+
   defp consume_block(
-         state = %Connection{peaks: peaks, blocked: blocked, last_ticket: last_ticket},
+         state = %Connection{
+           peaks: peaks,
+           reported_peaks: reported_peaks,
+           blocked: blocked,
+           last_ticket: last_ticket
+         },
          shell,
          peak
        ) do
@@ -1054,7 +1102,19 @@ defmodule DiodeClient.Connection do
         end
       end)
 
-    state = %{state | peaks: Map.put(peaks, shell, peak), blocked: blocked}
+    {reported_peaks, should_update?} =
+      if should_report_peak?(shell, Map.get(reported_peaks, shell), peak) do
+        {Map.put(reported_peaks, shell, peak), true}
+      else
+        {reported_peaks, false}
+      end
+
+    state = %{
+      state
+      | peaks: Map.put(peaks, shell, peak),
+        reported_peaks: reported_peaks,
+        blocked: blocked
+    }
 
     state =
       if not state.reported_stable and not is_atom(last_ticket) do
@@ -1064,13 +1124,18 @@ defmodule DiodeClient.Connection do
         state
       end
 
-    if last_ticket == :pending do
-      case create_update_ticket(state) do
-        %Connection{} = state -> update_info(state)
-        other -> other
-      end
-    else
-      update_info(state)
+    cond do
+      last_ticket == :pending ->
+        case create_update_ticket(state) do
+          %Connection{} = state -> update_info(state)
+          other -> other
+        end
+
+      should_update? ->
+        update_info(state)
+
+      true ->
+        state
     end
   end
 

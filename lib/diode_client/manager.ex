@@ -30,6 +30,8 @@ defmodule DiodeClient.Manager do
     :sticky,
     :traffic_best_timestamp,
     :debounce_timeout,
+    :update_timer,
+    :last_update_ms,
     :peak_subscribers,
     :peak_subscriber_refs,
     :local_peak_pollers,
@@ -82,6 +84,8 @@ defmodule DiodeClient.Manager do
       waiting_chain: %{},
       traffic_best: [],
       debounce_timeout: @initial_debounce_timeout,
+      update_timer: nil,
+      last_update_ms: nil,
       peak_subscribers: %{},
       peak_subscriber_refs: %{},
       local_peak_pollers: %{},
@@ -413,6 +417,7 @@ defmodule DiodeClient.Manager do
   end
 
   def handle_info(:update, state) do
+    state = %{state | update_timer: nil, last_update_ms: System.monotonic_time(:millisecond)}
     {:noreply, update(state)}
   end
 
@@ -720,13 +725,16 @@ defmodule DiodeClient.Manager do
   end
 
   def handle_call({:reset_server_list, list}, _from, state) do
+    state = cancel_update_timer(state)
+
     {:reply, :ok,
      restart_all(%{
        state
        | server_list: list,
          sticky: nil,
          traffic_best: [],
-         chain_peaks: %{}
+         chain_peaks: %{},
+         last_update_ms: nil
      })}
   end
 
@@ -945,16 +953,27 @@ defmodule DiodeClient.Manager do
     end
   end
 
-  defp schedule_update(state) do
-    pid = self()
-
-    Debouncer.immediate(
-      {__MODULE__, :update},
-      fn -> send(pid, :update) end,
-      state.debounce_timeout
-    )
-
+  defp schedule_update(state = %Manager{update_timer: timer}) when is_reference(timer) do
     state
+  end
+
+  defp schedule_update(state = %Manager{debounce_timeout: timeout, last_update_ms: last_ms}) do
+    delay =
+      if last_ms == nil do
+        0
+      else
+        max(0, timeout - (System.monotonic_time(:millisecond) - last_ms))
+      end
+
+    timer = Process.send_after(self(), :update, delay)
+    %{state | update_timer: timer}
+  end
+
+  defp cancel_update_timer(state = %Manager{update_timer: nil}), do: state
+
+  defp cancel_update_timer(state = %Manager{update_timer: timer}) do
+    Process.cancel_timer(timer)
+    %{state | update_timer: nil}
   end
 
   defp update(state) do
@@ -1155,7 +1174,15 @@ defmodule DiodeClient.Manager do
 
       not new_online ->
         for pid <- pids, do: safe_send(pid, :stop)
-        %{state | server_list: seed_list(), conns: %{}, traffic_best: []}
+
+        state
+        |> cancel_update_timer()
+        |> Map.merge(%{
+          server_list: seed_list(),
+          conns: %{},
+          traffic_best: [],
+          last_update_ms: nil
+        })
     end
   end
 
@@ -1348,4 +1375,10 @@ defmodule DiodeClient.Manager do
 
   @doc false
   def __test_local_shell__(shell), do: local_shell?(shell)
+
+  @doc false
+  def __test_schedule_update__(state), do: schedule_update(state)
+
+  @doc false
+  def __test_cancel_update_timer__(state), do: cancel_update_timer(state)
 end

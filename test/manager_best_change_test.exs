@@ -218,4 +218,50 @@ defmodule DiodeClient.ManagerBestChangeTest do
       assert recover_diag.new_best == [eu1]
     end
   end
+
+  describe "internal update timer coalescing" do
+    test "coalesces 1000 schedule_update calls into a single timer without touching Debouncer" do
+      deb = Process.whereis(Debouncer)
+      {:reductions, dr0} = if deb, do: Process.info(deb, :reductions), else: {:reductions, 0}
+
+      state0 =
+        base_state(%{}, [])
+        |> Map.put(:debounce_timeout, 80)
+        |> Map.put(:update_timer, nil)
+        |> Map.put(:last_update_ms, nil)
+
+      # First call fires immediately (delay 0)
+      state1 = Manager.__test_schedule_update__(state0)
+      assert is_reference(state1.update_timer)
+
+      # Next 999 calls reuse the exact same timer ref (no new timers, no Debouncer casts)
+      state_after =
+        Enum.reduce(1..999, state1, fn _, s ->
+          Manager.__test_schedule_update__(s)
+        end)
+
+      assert state_after.update_timer == state1.update_timer
+
+      {:reductions, dr1} = if deb, do: Process.info(deb, :reductions), else: {:reductions, 0}
+      assert dr1 - dr0 == 0
+
+      assert_receive :update, 200
+      refute_receive :update, 30
+
+      # After :update runs, the next schedule_update waits for the remaining debounce window
+      {:noreply, after_update} = Manager.handle_info(:update, state_after)
+      assert after_update.update_timer == nil
+      assert is_integer(after_update.last_update_ms)
+
+      delayed = Manager.__test_schedule_update__(after_update)
+      assert is_reference(delayed.update_timer)
+      refute_receive :update, 20
+
+      # set_online false cancels the pending timer and resets last_update_ms
+      offline = Manager.__test_set_online__(delayed, false)
+      assert offline.update_timer == nil
+      assert offline.last_update_ms == nil
+      refute_receive :update, 100
+    end
+  end
 end
