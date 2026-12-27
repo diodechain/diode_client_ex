@@ -364,4 +364,20 @@ defmodule DiodeClient.ConnectionRpcTest do
       assert :atomics.get(attempts, 1) == 1
     end
   end
+
+  describe "Connection.idle_until/2" do
+    test "returns immediately without :timeout_value when deadline has already passed" do
+      state = %Connection{
+        events: :queue.new(),
+        fleet: <<0::160>>,
+        server: "relay.example",
+        server_ports: []
+      }
+
+      past_deadline = System.monotonic_time(:millisecond) - 100
+      send(self(), :ping)
+
+      assert Connection.idle_until(state, past_deadline) == state
+    end
+  end
 end

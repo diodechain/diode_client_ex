@@ -410,6 +410,9 @@ defmodule DiodeClient.Shell.Common do
       :revert ->
         Logger.warning("Identity contract at #{DiodeClient.Base16.encode(id)} reverted")
         0
+
+      {:error, _} = err ->
+        err
     end
   end
 

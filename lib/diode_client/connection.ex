@@ -210,7 +210,7 @@ defmodule DiodeClient.Connection do
               debug("connect() backoff delayed by #{delay}ms, trying port #{port}")
             end
 
-            now = timestamp()
+            now = System.monotonic_time(:millisecond)
             idle_until(state, now + delay)
           else
             state
@@ -223,8 +223,9 @@ defmodule DiodeClient.Connection do
     end
   end
 
-  defp idle_until(state = %Connection{}, deadline) do
-    timeout = deadline - timestamp()
+  @doc false
+  def idle_until(state = %Connection{}, deadline) do
+    timeout = max(0, deadline - System.monotonic_time(:millisecond))
 
     receive do
       :ping ->
@@ -250,32 +251,43 @@ defmodule DiodeClient.Connection do
         NetworkMonitor.close_on_down(socket, :ssl)
         state = %{state | latency: timestamp() - now}
 
-        server_wallet = Wallet.from_pubkey(Certs.extract(socket))
-        server_address = Wallet.address!(server_wallet)
-        :ok = :ssl.setopts(socket, active: true)
-        set_keepalive(socket)
-        pid = self()
+        case Certs.extract_safe(socket) do
+          {:ok, pubkey} ->
+            server_wallet = Wallet.from_pubkey(pubkey)
+            server_address = Wallet.address!(server_wallet)
+            :ok = :ssl.setopts(socket, active: true)
+            set_keepalive(socket)
+            pid = self()
 
-        spawn_link(fn ->
-          for shell <- state.shells do
-            subscribe_block!(pid, shell)
-          end
-        end)
+            spawn_link(fn ->
+              for shell <- state.shells do
+                subscribe_block!(pid, shell)
+              end
+            end)
 
-        recv_id = Map.put(recv_id, @hello_req, %Cmd{cmd: "hello"})
+            recv_id = Map.put(recv_id, @hello_req, %Cmd{cmd: "hello"})
 
-        state =
-          %Connection{
-            state
-            | socket: socket,
-              server_wallet: server_wallet,
-              server_address: server_address,
-              recv_id: recv_id
-          }
-          |> update_info()
-          |> ssl_send!(Rlp.encode!([@hello_req, ["hello", @vsn, "zlib"]]))
+            state =
+              %Connection{
+                state
+                | socket: socket,
+                  server_wallet: server_wallet,
+                  server_address: server_address,
+                  recv_id: recv_id
+              }
+              |> update_info()
+              |> ssl_send!(Rlp.encode!([@hello_req, ["hello", @vsn, "zlib"]]))
 
-        {:noreply, state}
+            {:noreply, state}
+
+          {:error, reason} ->
+            debug("connect() peercert failed: #{inspect(reason)}")
+            :ssl.close(socket)
+            NodeScorer.report_failure(state.server)
+
+            state = update_info(%{state | latency: @inital_latency})
+            {:retry, state}
+        end
 
       {:error, reason} ->
         debug("connect() failed: #{inspect(reason)}")

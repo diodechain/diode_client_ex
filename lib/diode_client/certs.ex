@@ -7,6 +7,12 @@ defmodule DiodeClient.Certs do
     id_from_der(cert)
   end
 
+  def extract_safe(socket) do
+    with {:ok, cert} <- :ssl.peercert(socket) do
+      {:ok, id_from_der(cert)}
+    end
+  end
+
   def id_from_file(filename) do
     pem = :public_key.pem_decode(File.read!(filename))
     cert = :proplists.lookup(:Certificate, pem)
