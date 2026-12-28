@@ -264,13 +264,15 @@ defmodule DiodeClient.Contracts.Factory do
   end
 
   def create_identity_meta_tx(shell) do
-    shell.create_meta_transaction(
-      address(shell),
-      "Create",
-      ["address", "bytes32", "address"],
-      [DiodeClient.address(), identity_salt(shell), drive_member_target(shell)],
-      shell.get_meta_nonce(DiodeClient.address())
-    )
+    with nonce when is_integer(nonce) <- shell.get_meta_nonce(DiodeClient.address()) do
+      shell.create_meta_transaction(
+        address(shell),
+        "Create",
+        ["address", "bytes32", "address"],
+        [DiodeClient.address(), identity_salt(shell), drive_member_target(shell)],
+        nonce
+      )
+    end
   end
 
   def create_identity_request(shell) do

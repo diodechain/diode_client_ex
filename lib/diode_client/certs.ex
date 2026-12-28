@@ -3,8 +3,18 @@ defmodule DiodeClient.Certs do
   alias DiodeClient.Secp256k1
 
   def extract(socket) do
-    {:ok, cert} = :ssl.peercert(socket)
-    id_from_der(cert)
+    {:ok, id} = extract_safe(socket)
+    id
+  end
+
+  def extract_safe(socket) do
+    with {:ok, cert} <- :ssl.peercert(socket) do
+      {:ok, id_from_der(cert)}
+    end
+  rescue
+    e -> {:error, {:invalid_cert, Exception.message(e)}}
+  catch
+    :exit, reason -> {:error, {:invalid_cert, reason}}
   end
 
   def id_from_file(filename) do

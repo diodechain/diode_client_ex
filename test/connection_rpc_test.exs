@@ -364,4 +364,56 @@ defmodule DiodeClient.ConnectionRpcTest do
       assert :atomics.get(attempts, 1) == 1
     end
   end
+
+  describe "Connection.idle_until/2" do
+    test "returns immediately without :timeout_value when deadline has already passed" do
+      state = %Connection{
+        events: :queue.new(),
+        fleet: <<0::160>>,
+        server: "relay.example",
+        server_ports: []
+      }
+
+      past_deadline = System.monotonic_time(:millisecond) - 100
+      send(self(), :ping)
+
+      assert Connection.idle_until(state, past_deadline) == state
+      # Short-circuits without scanning or consuming queued messages.
+      assert_received :ping
+    end
+
+    test "returns once deadline expires while handling :ping messages" do
+      state = %Connection{
+        events: :queue.new(),
+        fleet: <<0::160>>,
+        server: "relay.example",
+        server_ports: []
+      }
+
+      deadline = System.monotonic_time(:millisecond) + 30
+      send(self(), :ping)
+      send(self(), :ping)
+
+      assert Connection.idle_until(state, deadline) == state
+      assert System.monotonic_time(:millisecond) >= deadline
+    end
+  end
+
+  describe "Connection :peerid" do
+    test "replies with cached server_wallet without calling Certs.extract" do
+      wallet = DiodeClient.Wallet.new()
+
+      state = %Connection{
+        events: :queue.new(),
+        fleet: <<0::160>>,
+        server: "relay.example",
+        server_ports: [],
+        server_wallet: wallet,
+        socket: :closed_socket
+      }
+
+      assert {:noreply, ^state} = Connection.handle_info({self(), :peerid}, state)
+      assert_receive {:ret, ^wallet}
+    end
+  end
 end

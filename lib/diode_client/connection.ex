@@ -213,7 +213,7 @@ defmodule DiodeClient.Connection do
               debug("connect() backoff delayed by #{delay}ms, trying port #{port}")
             end
 
-            now = timestamp()
+            now = System.monotonic_time(:millisecond)
             idle_until(state, now + delay)
           else
             state
@@ -226,67 +226,87 @@ defmodule DiodeClient.Connection do
     end
   end
 
-  defp idle_until(state = %Connection{}, deadline) do
-    timeout = deadline - timestamp()
+  @doc false
+  def idle_until(state = %Connection{}, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-    receive do
-      :ping ->
-        idle_until(state, deadline)
+    if remaining <= 0 do
+      state
+    else
+      receive do
+        :ping ->
+          idle_until(state, deadline)
 
-      :report_info ->
-        idle_until(state, deadline)
+        :report_info ->
+          idle_until(state, deadline)
 
-      msg = {:subscribe, _} ->
-        {:noreply, state} = handle_info(msg, state)
-        idle_until(state, deadline)
-    after
-      timeout -> state
+        msg = {:subscribe, _} ->
+          {:noreply, state} = handle_info(msg, state)
+          idle_until(state, deadline)
+      after
+        remaining -> state
+      end
     end
   end
 
-  defp connect(state = %Connection{server: server, recv_id: recv_id}, port) do
-    now = timestamp()
+  defp connect(state = %Connection{server: server}, port) do
+    now = System.monotonic_time(:millisecond)
 
-    :ssl.connect(String.to_charlist(server), port, ssl_options(role: :client), 25_000)
-    |> case do
+    case :ssl.connect(String.to_charlist(server), port, ssl_options(role: :client), 25_000) do
       {:ok, socket} ->
-        NetworkMonitor.close_on_down(socket, :ssl)
-        state = %{state | latency: timestamp() - now}
+        case setup_connected_socket(socket) do
+          {:ok, pubkey} ->
+            NetworkMonitor.close_on_down(socket, :ssl)
+            state = %{state | latency: System.monotonic_time(:millisecond) - now}
+            finalize_connection(state, socket, pubkey)
 
-        server_wallet = Wallet.from_pubkey(Certs.extract(socket))
-        server_address = Wallet.address!(server_wallet)
-        :ok = :ssl.setopts(socket, active: true)
-        set_keepalive(socket)
-        pid = self()
-        conn_ref = make_ref()
-
-        for shell <- state.shells do
-          spawn(fn -> subscribe_block!(pid, shell) end)
+          {:error, reason} ->
+            debug("connect() socket setup failed: #{inspect(reason)}")
+            :ssl.close(socket)
+            NodeScorer.report_failure(state.server)
+            {:retry, update_info(%{state | latency: @inital_latency})}
         end
-
-        recv_id = Map.put(recv_id, @hello_req, %Cmd{cmd: "hello"})
-
-        state =
-          %Connection{
-            state
-            | socket: socket,
-              conn_ref: conn_ref,
-              server_wallet: server_wallet,
-              server_address: server_address,
-              recv_id: recv_id
-          }
-          |> update_info()
-          |> ssl_send!(Rlp.encode!([@hello_req, ["hello", @vsn, "zlib"]]))
-
-        {:noreply, state}
 
       {:error, reason} ->
         debug("connect() failed: #{inspect(reason)}")
         NodeScorer.report_failure(state.server)
-
-        state = update_info(%{state | latency: @inital_latency})
-        {:retry, state}
+        {:retry, update_info(%{state | latency: @inital_latency})}
     end
+  end
+
+  defp setup_connected_socket(socket) do
+    with {:ok, pubkey} <- Certs.extract_safe(socket),
+         :ok <- :ssl.setopts(socket, active: true),
+         :ok <- set_keepalive(socket) do
+      {:ok, pubkey}
+    end
+  end
+
+  defp finalize_connection(state = %Connection{recv_id: recv_id}, socket, pubkey) do
+    server_wallet = Wallet.from_pubkey(pubkey)
+    server_address = Wallet.address!(server_wallet)
+    pid = self()
+    conn_ref = make_ref()
+
+    for shell <- state.shells do
+      spawn(fn -> subscribe_block!(pid, shell) end)
+    end
+
+    recv_id = Map.put(recv_id, @hello_req, %Cmd{cmd: "hello"})
+
+    state =
+      %Connection{
+        state
+        | socket: socket,
+          conn_ref: conn_ref,
+          server_wallet: server_wallet,
+          server_address: server_address,
+          recv_id: recv_id
+      }
+      |> update_info()
+      |> ssl_send!(Rlp.encode!([@hello_req, ["hello", @vsn, "zlib"]]))
+
+    {:noreply, state}
   end
 
   def timestamp() do
@@ -878,7 +898,8 @@ defmodule DiodeClient.Connection do
         {:noreply, state}
 
       {pid, :peerid} ->
-        send(pid, {:ret, Wallet.from_pubkey(Certs.extract(socket))})
+        wallet = state.server_wallet || Wallet.from_pubkey(Certs.extract(socket))
+        send(pid, {:ret, wallet})
         {:noreply, state}
 
       :ping ->
@@ -1564,16 +1585,15 @@ defmodule DiodeClient.Connection do
     tcp_keepidle = 4
     tcp_keepintvl = 5
 
-    :ok = set_tcpopt(socket, sol_socket, so_keepalive, 1)
-    :ok = set_tcpopt(socket, ipproto_tcp, tcp_keepcnt, 5)
-    :ok = set_tcpopt(socket, ipproto_tcp, tcp_keepidle, 60)
-    :ok = set_tcpopt(socket, ipproto_tcp, tcp_keepintvl, 60)
-    :ok
+    with :ok <- set_tcpopt(socket, sol_socket, so_keepalive, 1),
+         :ok <- set_tcpopt(socket, ipproto_tcp, tcp_keepcnt, 5),
+         :ok <- set_tcpopt(socket, ipproto_tcp, tcp_keepidle, 60) do
+      set_tcpopt(socket, ipproto_tcp, tcp_keepintvl, 60)
+    end
   end
 
   defp set_keepalive(_other, socket) do
-    :ok = :ssl.setopts(socket, keepalive: true)
-    :ok
+    :ssl.setopts(socket, keepalive: true)
   end
 
   defp set_tcpopt(socket, level, opt, value) do

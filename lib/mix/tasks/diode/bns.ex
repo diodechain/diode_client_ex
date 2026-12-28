@@ -70,16 +70,22 @@ defmodule Mix.Tasks.Diode.Bns do
   defp await_transaction(tx) do
     peak = DiodeClient.Manager.get_peak(Transaction.shell(tx))
     nonce = Transaction.nonce(tx)
-    user_nonce = Transaction.user_nonce(tx)
 
-    if nonce >= user_nonce do
-      IO.puts(
-        "Waiting for transaction #{nonce} to be mined, current nonce: #{user_nonce} @ #{Block.number(peak)}"
-      )
+    case Transaction.user_nonce(tx) do
+      {:error, reason} ->
+        IO.puts("Failed to fetch nonce: #{inspect(reason)}, retrying...")
+        Process.sleep(1000)
+        await_transaction(tx, peak)
 
-      await_transaction(tx, peak)
-    else
-      IO.puts("Transaction #{nonce} already mined")
+      user_nonce when nonce >= user_nonce ->
+        IO.puts(
+          "Waiting for transaction #{nonce} to be mined, current nonce: #{user_nonce} @ #{Block.number(peak)}"
+        )
+
+        await_transaction(tx, peak)
+
+      _user_nonce ->
+        IO.puts("Transaction #{nonce} already mined")
     end
   end
 
@@ -91,20 +97,26 @@ defmodule Mix.Tasks.Diode.Bns do
       await_transaction(tx, new_peak)
     else
       nonce = Transaction.nonce(tx)
-      user_nonce = Transaction.user_nonce(tx)
-      # Compare before string interpolation: Elixir 1.20's type checker widens
-      # types via String.Chars.to_string/1 and would warn on nonce >= user_nonce.
-      pending? = nonce >= user_nonce
 
-      IO.puts(
-        "Waiting for transaction #{nonce} to be mined, current nonce: #{user_nonce} @ #{Block.number(new_peak)}"
-      )
+      case Transaction.user_nonce(tx) do
+        {:error, reason} ->
+          IO.puts("Failed to fetch nonce: #{inspect(reason)}, retrying...")
+          Process.sleep(5000)
+          await_transaction(tx, new_peak)
 
-      if pending? do
-        Process.sleep(5000)
-        await_transaction(tx, new_peak)
-      else
-        IO.puts("Transaction #{nonce} already mined")
+        user_nonce ->
+          pending? = nonce >= user_nonce
+
+          IO.puts(
+            "Waiting for transaction #{nonce} to be mined, current nonce: #{user_nonce} @ #{Block.number(new_peak)}"
+          )
+
+          if pending? do
+            Process.sleep(5000)
+            await_transaction(tx, new_peak)
+          else
+            IO.puts("Transaction #{nonce} already mined")
+          end
       end
     end
   end
