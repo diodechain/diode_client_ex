@@ -246,7 +246,7 @@ defmodule DiodeClient.Transaction do
     end
   end
 
-  @spec user_nonce(t() | MetaTransaction.t()) :: integer()
+  @spec user_nonce(t() | MetaTransaction.t()) :: integer() | {:error, any()}
   def user_nonce(tx = %Transaction{}), do: shell!(tx).get_account(from(tx)).nonce
   def user_nonce(tx = %MetaTransaction{}), do: shell!(tx).get_meta_nonce(from(tx))
 end

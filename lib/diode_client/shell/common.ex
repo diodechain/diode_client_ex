@@ -69,13 +69,16 @@ defmodule DiodeClient.Shell.Common do
           if Keyword.get(opts, :meta_transaction, false) do
             wallet = DiodeClient.ensure_wallet()
             from = Wallet.address!(wallet)
-            nonce = Keyword.get(opts, :nonce) || get_meta_nonce(from, peak(), opts)
 
-            create_meta_transaction(address, function_name, types, values, nonce, opts)
+            with nonce when is_integer(nonce) <-
+                   Keyword.get(opts, :nonce) || get_meta_nonce(from, peak(), opts) do
+              create_meta_transaction(address, function_name, types, values, nonce, opts)
+              |> send_transaction()
+            end
           else
             create_transaction(address, function_name, types, values, opts)
+            |> send_transaction()
           end
-          |> send_transaction()
         end
 
         def create_transaction(address, function_name, types, values, opts \\ [])
