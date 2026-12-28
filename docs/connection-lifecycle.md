@@ -8,7 +8,7 @@ This document describes how `DiodeClient.Connection` and `DiodeClient.Manager` m
 | ------- | ---- |
 | `DiodeClient.Manager` | Owns one `Connection` per seed relay; routes traffic; aggregates chain peaks |
 | `DiodeClient.Connection` | One TLS session to a relay; multiplexes ports, RPC, tickets, and block peaks |
-| Poll subprocess | Linked fallback when `subscribe` RPC fails; polls `getblockpeak` / `getblockheader` on `block_time` interval |
+| Poll subprocess | Monitored fallback per connection generation when legacy relays lack `subscribe`; polls `getblockpeak` / `getblockheader` on `block_time` interval |
 
 Each seed node gets a globally registered `Connection` (`{:global, {Connection, server_url}}`). The Manager starts connections, monitors them, and restarts seed connections after abnormal exit.
 
@@ -43,7 +43,7 @@ reset_count incremented
 
 **Connection → relay**
 
-- `connect/2` opens TLS (`:ssl.connect/4`), extracts the relay wallet from the peer cert, sends `hello`, and spawns a **linked** process that calls `subscribe_block!/2` for each subscribed shell.
+- `connect/2` opens TLS (`:ssl.connect/4`), extracts the relay wallet from the peer cert, generates a fresh `conn_ref`, sends `hello`, and spawns an **unlinked** `subscribe_block!/2` process per subscribed shell.
 
 ## Block subscription and poll fallback
 
@@ -51,43 +51,36 @@ Relays can push new block headers via `subscribe`. When that RPC fails, `Connect
 
 ```
 connect/2
-  └─ spawn_link subscribe_block!(conn, shell)   # per shell
-       ├─ mark_subscribed (dedupe via GenServer call)
-       ├─ rpc subscribe → ["ok"]                  # push path: relay sends blockheader
-       └─ rpc subscribe → {:error, _}             # fallback path:
-            └─ spawn_link poll(conn, shell)
-                 ├─ monitor Connection PID
-                 ├─ every shell.block_time(): getblockpeak + getblockheader
-                 ├─ send {:peak, shell, block} to Connection
-                 └─ on {:DOWN, conn}: exit :ok
+  └─ spawn subscribe_block!(conn, shell)          # unlinked, per shell
+       ├─ mark_subscribed (returns {:ok, conn_ref})
+       ├─ rpc subscribe (conn_ref, reset_on_timeout: false)
+       │    ├─ ["ok"]                             # push path: relay sends blockheader
+       │    ├─ {:error, legacy_unsupported}       # allowlist fallback path:
+       │    │    └─ Connection spawns unlinked poll(conn, shell, conn_ref, mon)
+       │    │         ├─ mutually monitored (Connection tracks {pid, mon_ref})
+       │    │         ├─ every shell.block_time(): getblockpeak + getblockheader
+       │    │         ├─ send {:peak, shell, conn_ref, block} to Connection
+       │    │         └─ exits :ok on :stop, {:DOWN, conn}, remote_closed, or unsupported chain
+       │    └─ transient/unsupported chain/other  # ignored (no poller leak)
 ```
 
 **Poll subprocess lifetime**
 
-- Poll processes are **linked** to `Connection` (via `spawn_link` in `subscribe_block!/2`).
-- They **survive** in-process `reset/1` / reconnect: `Connection` does not die on `ssl_closed`, so poll keeps running and receives `{:DOWN, ...}` only when the GenServer actually terminates.
-- On reconnect, `connect/2` spawns fresh `subscribe_block!/2` workers; `mark_subscribed` prevents duplicate subscribe attempts for the same shell until `reset/1` clears `subscribed`.
-
-**Why poll must tolerate `remote_closed`**
-
-During `reset/1`, pending and in-flight RPCs are answered with `["error", "remote_closed"]`. `Connection.rpc/3` surfaces that as `{:error, "remote_closed"}`.
-
-Before handling errors, the poll loop pattern-matched only list replies (`[binnum] = rpc(...)`). A `MatchError` in the linked poll process caused:
-
-1. `Connection` to receive `{:EXIT, poll_pid, {%MatchError{}, _}}`
-2. `handle_info({:EXIT, ...})` to treat it as a non-port crash → close SSL and **stop** the whole `Connection` GenServer
-
-That turned a transient disconnect during fallback polling into a full connection death (and Manager restart). The fix retries on the next `block_time` tick instead.
+- Poll processes are **unlinked** and mutually monitored with `Connection` (tracked in `state.pollers` as `{poller_pid, mon_ref}` keyed by `shell` and gated by `conn_ref`).
+- They are **stopped** on `reset/1`, `:stop` (even while draining open ports), and `terminate/2`.
+- On unexpected poller `:DOWN` while connected, `Connection` removes `shell` from both `pollers` and `subscribed` without crashing.
+- Peak messages are tagged with `conn_ref` (`{:peak, shell, conn_ref, block}`) so stale peaks from a prior connection generation are ignored.
 
 Expected poll behaviour on errors:
 
 | RPC result | Poll action |
 | ---------- | ----------- |
-| `[binnum]` + `[block]` | `send {:peak, ...}`; continue loop |
-| `{:error, "remote_closed"}` | Skip tick; continue loop (relay resetting or socket down) |
-| `{:error, other}` | Same — continue loop |
-| Unexpected shape | `with`/`else` continues loop (no crash) |
-| `{:DOWN, conn}` | Exit `:ok` |
+| `[binnum]` + `[block]` | `send {:peak, shell, conn_ref, block}`; continue loop |
+| `{:error, "remote_closed"}` | Exit `:ok` (connection reset or dead) |
+| `{:error, "invalid chain"}` / `"bad input"` (or list containing them) | Exit `:ok` (chain unsupported on relay) |
+| `{:error, other}` (e.g. `:timeout`) | Skip tick; continue loop (does not reset connection) |
+| Unexpected shape | Skip tick; continue loop (no crash) |
+| `:stop` or `{:DOWN, conn}` | Exit `:ok` |
 
 ## `remote_closed` propagation
 
